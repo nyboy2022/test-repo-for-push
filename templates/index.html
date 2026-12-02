@@ -83,7 +83,7 @@ th{font-size:12px;font-weight:550;color:var(--muted);text-align:left;padding:6px
 td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 tr:last-child td{border-bottom:0}
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
-.rule-table td:nth-child(1){width:130px}.rule-table td:nth-child(2){width:230px}.rule-table td:nth-child(4){width:88px;text-align:center}.rule-table td:nth-child(5){width:44px}
+.rule-table td:nth-child(1){width:130px}.rule-table td:nth-child(2){width:230px}.rule-table td:nth-child(4){width:88px;text-align:center}.rule-table td:nth-child(5){width:104px}
 .rule-table th:nth-child(4){text-align:center}
 .rule-table input.note{margin-top:5px;font-size:12px;min-height:28px;padding:3px 8px}
 .hook-line{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-height:34px}
@@ -131,7 +131,19 @@ dialog{background:var(--surface);color:var(--text);border:1px solid var(--line-s
 dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog h3{margin:0 0 8px;font-size:15px}
 dialog p{margin:0 0 16px;color:var(--muted)}
-.dialog-actions{display:flex;justify-content:flex-end;gap:8px}
+.dialog-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+dialog.wide{max-width:480px}
+.bf-source{margin:0 0 14px;font-size:13px;overflow-wrap:anywhere}
+.bf-source b{font-weight:600}
+input[type=datetime-local]{width:100%;background:var(--surface);border:1px solid var(--line-strong);border-radius:7px;padding:6px 10px;min-height:34px}
+.bf-hint{font-size:12px;color:var(--muted);margin-top:4px}
+.bf-box{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0 0 16px;background:var(--surface-2);font-size:13px}
+.bf-box strong{font-size:15px}
+.bf-box.bad{background:var(--bad-soft);color:var(--bad);border-color:transparent}
+.bf-box ul{margin:8px 0 0;padding-left:18px;max-height:140px;overflow:auto}
+.bf-box progress{width:100%;height:8px;margin-top:8px;accent-color:var(--accent)}
+.rule-table td:nth-child(5){white-space:nowrap}
+.rule-actions{display:flex;gap:2px;justify-content:flex-end}
 
 @media (max-width:860px){
   .top-inner,nav,main{padding-left:16px;padding-right:16px}
@@ -254,6 +266,19 @@ dialog p{margin:0 0 16px;color:var(--muted)}
   <button class="btn primary" data-action="save">保存配置</button>
 </div>
 <div id="toast" class="toast hidden" role="status"></div>
+<dialog id="backfill" class="wide" aria-labelledby="bfTitle">
+  <h3 id="bfTitle">补发历史消息</h3>
+  <p class="bf-source" id="bfSource"></p>
+  <label class="field"><span>从这个时间开始补发，到现在为止</span><input type="datetime-local" id="bfSince"></label>
+  <div class="bf-hint" id="bfHint" style="margin:-6px 0 14px"></div>
+  <div class="bf-box hidden" id="bfResult" role="status"></div>
+  <div class="dialog-actions">
+    <button class="btn" id="bfClose">关闭</button>
+    <button class="btn" id="bfPreview">预览</button>
+    <button class="btn primary" id="bfStart" disabled>开始补发</button>
+    <button class="btn danger hidden" id="bfCancel">取消补发</button>
+  </div>
+</dialog>
 <dialog id="confirm"><h3 id="confirmTitle"></h3><p id="confirmText"></p><div class="dialog-actions"><button class="btn" id="confirmNo">取消</button><button class="btn danger" id="confirmYes">确定</button></div></dialog>
 
 <script>
@@ -289,7 +314,7 @@ function showTab(name){if(!$(`[data-view="${name}"]`))name='overview';
 function setDirty(v=true){state.dirty=v;$('#savebar').classList.toggle('hidden',!v)}
 async function loadConfig(){const {config:c}=await api('/api/config');
   state.accounts=c.accounts.map(a=>({...a,user_token:''}));
-  state.rules=c.forward_rules.map(r=>({...r,key:state.nextKey++,webhook_url:'',editing:false}));
+  state.rules=c.forward_rules.map(r=>({...r,key:state.nextKey++,webhook_url:'',editing:false,saved:{account_id:r.account_id,channel_id:r.channel_id}}));
   $('#debug').checked=c.debug;$('#ignoreBots').checked=c.options.ignore_bots;$('#autoRestart').checked=c.options.auto_restart;$('#autoStart').checked=c.options.auto_start;$('#maxRetries').value=c.options.max_retries;$('#queueSize').value=c.options.queue_size;
   renderAccountFilter();renderRules();renderAccounts();renderOverview();setDirty(false)}
 function validate(){
@@ -329,7 +354,7 @@ function renderRules(){const rows=visibleRules(),options=id=>state.accounts.map(
     <td data-label="来源频道或分类 ID"><input type="text" class="r-channel mono ${r.channel_id&&!/^\d+$/.test(r.channel_id)?'invalid':''}" inputmode="numeric" value="${esc(r.channel_id)}" placeholder="例如 123456789012345678" aria-label="来源 ID"><input type="text" class="note r-note" maxlength="60" value="${esc(r.note)}" placeholder="备注（可选）" aria-label="备注"></td>
     <td data-label="目标 Webhook"><div class="r-health ${showInput?'hidden':''}">${healthHtml(r)}</div>${showInput?`<input type="password" class="r-hook" autocomplete="off" value="${esc(r.webhook_url)}" placeholder="粘贴 Webhook URL" aria-label="Webhook URL">${r.webhook_configured?`<button class="link" data-rule-action="cancel-hook" style="margin-top:4px">保留现有的 ${esc(r.webhook_hint)}</button>`:''}`:''}</td>
     <td data-label="转发机器人和 Webhook 消息"><input type="checkbox" class="r-auto" ${r.allow_automated?'checked':''} aria-label="转发自动消息"></td>
-    <td><button class="btn ghost" data-rule-action="remove" title="删除规则" aria-label="删除规则">✕</button></td></tr>`}).join('');
+    <td><div class="rule-actions">${(()=>{const why=backfillBlocker(r);return`<button class="btn ghost" data-rule-action="backfill" ${why?`disabled title="${esc(why)}"`:'title="补发这个来源的历史消息"'}>补发</button>`})()}<button class="btn ghost" data-rule-action="remove" title="删除规则" aria-label="删除规则">✕</button></div></td></tr>`}).join('');
   $('#ruleEmpty').classList.toggle('hidden',rows.length>0)}
 function ruleFromEvent(e){const row=e.target.closest('tr[data-key]');return row&&state.rules.find(r=>r.key===+row.dataset.key)}
 function updateRuleHealth(){$$('#ruleRows tr[data-key]').forEach(row=>{const r=state.rules.find(x=>x.key===+row.dataset.key),box=row.querySelector('.r-health');if(!r||!box)return;const html=healthHtml(r);if(box._html!==html){box.innerHTML=html;box._html=html}})}
@@ -340,7 +365,59 @@ $('#ruleRows').addEventListener('click',e=>{const action=e.target.dataset.ruleAc
   if(action==='remove'){state.rules=state.rules.filter(x=>x!==r);setDirty()}
   if(action==='edit-hook'){r.editing=true}
   if(action==='cancel-hook'){r.editing=false;r.webhook_url=''}
+  if(action==='backfill')return openBackfill(r);
   renderRules();renderOverview()});
+
+/* Backfill */
+const BF_ACTIVE=['planning','sending'];
+function backfillBlocker(r){
+  if(!r.saved||r.saved.account_id!==r.account_id||r.saved.channel_id!==r.channel_id||r.webhook_url)return'这条规则有未保存的修改，保存后才能补发';
+  if(ruleHealth(r).label==='已失效')return'目标 Webhook 已失效，重新创建后才能补发';
+  return''}
+function localInput(d){const p=n=>String(n).padStart(2,'0');return`${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`}
+function fmtTime(iso){return iso?new Date(iso).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'—'}
+function bfBody(){return JSON.stringify({account_id:state.bf.account_id,channel_id:state.bf.channel_id,since:new Date($('#bfSince').value).toISOString()})}
+function bfBox(html,bad=false){const b=$('#bfResult');b.className=`bf-box${bad?' bad':''}`;b.innerHTML=html}
+function bfJobIsMine(){const j=state.backfill;return j&&state.bf&&j.channel_id===state.bf.channel_id&&j.account_id===state.bf.account_id}
+async function openBackfill(r){const why=backfillBlocker(r);if(why){renderRules();return toast(why,true)}
+  state.bf={account_id:r.account_id,channel_id:r.channel_id,preview:null,finished:false};
+  if(BF_ACTIVE.includes(state.backfill?.state)&&bfJobIsMine())state.bf.finished=true;
+  $('#bfSource').innerHTML=`来源 <b class="mono">${esc(r.channel_id)}</b>${r.note?`（${esc(r.note)}）`:''} · 账号 ${esc(accountName(r.account_id))}<br>目标 ${esc(hookName(r))}`;
+  const now=new Date(),min=new Date(now-30*864e5);$('#bfSince').min=localInput(min);$('#bfSince').max=localInput(now);
+  $('#bfSince').value=localInput(new Date(now-864e5));$('#bfHint').textContent='正在查找最后一次成功转发的时间…';
+  $('#bfResult').classList.add('hidden');renderBackfillDialog();$('#backfill').showModal();
+  try{const d=await api(`/api/backfill/last-sent?channel_id=${encodeURIComponent(r.channel_id)}`);if(state.bf?.channel_id!==r.channel_id)return;
+    if(d.last_sent&&new Date(d.last_sent)>min){$('#bfSince').value=localInput(new Date(d.last_sent));$('#bfHint').textContent=`默认从最后一次成功转发（${fmtTime(d.last_sent)}）开始。已转发过的消息会自动跳过。`}
+    else $('#bfHint').textContent=d.last_sent?'最后一次转发已超过 30 天，默认补发最近 24 小时。最多可补发 30 天。':'没有找到转发记录，默认补发最近 24 小时。最多可补发 30 天。'}
+  catch(e){$('#bfHint').textContent='已转发过的消息会自动跳过。最多可补发 30 天。'}}
+function renderBackfillDialog(){if(!state.bf)return;const j=state.backfill,mine=bfJobIsMine(),active=j&&BF_ACTIVE.includes(j.state),p=state.bf.preview;
+  $('#bfCancel').classList.toggle('hidden',!(active&&mine));$('#bfStart').classList.toggle('hidden',active&&mine);
+  $('#bfPreview').disabled=$('#bfSince').disabled=!!(active&&mine);
+  $('#bfStart').disabled=!p||!p.pending||!!active;
+  if(active&&!mine){bfBox(`另一个来源（<span class="mono">${esc(j.channel_id)}</span>）正在补发，结束后才能开始新的补发。`);return}
+  if(mine&&j.state==='planning'){bfBox('正在读取历史消息…');return}
+  if(mine&&j.state==='sending'){bfBox(`<strong>正在补发 ${num(j.done)} / ${num(j.total)}</strong><progress max="${j.total||1}" value="${j.done||0}"></progress><div class="bf-hint">关闭这个窗口不会中断补发。</div>`);return}
+  if(mine&&state.bf.finished&&['done','cancelled','failed'].includes(j.state)){
+    if(j.state==='failed')bfBox(`补发失败：${esc(j.error)}${j.done?`<br>失败前已发送 ${num(j.done)} 条。`:''}`,true);
+    else bfBox(`<strong>${j.state==='done'?'补发完成':'已取消'}</strong>，共发送 ${num(j.done)} 条${j.state==='cancelled'?`（计划 ${num(j.total)} 条）`:''}。`);return}
+  if(p){const chans=p.is_category?`<ul>${p.channels.map(c=>`<li>#${esc(c.name||c.id)}：${c.error?esc(c.error):`${num(c.pending)} 条${c.skipped?`，跳过 ${num(c.skipped)}`:''}`}</li>`).join('')}</ul>`:'';
+    bfBox(p.pending?`<strong>将补发 ${num(p.pending)} 条</strong>${p.skipped?`，另有 ${num(p.skipped)} 条已转发过，会跳过`:''}<div class="bf-hint">时间范围 ${fmtTime(p.first_at)} – ${fmtTime(p.last_at)}${p.truncated?`。一次最多补发 ${num(state.bf.limit)} 条，先发最早的这部分，之后可再补发一次`:''}</div>${chans}`
+      :`<strong>没有需要补发的消息</strong>${p.skipped?`，这段时间的 ${num(p.skipped)} 条都已转发过`:''}。${chans}`)}}
+async function previewBackfill(){const b=$('#bfPreview');if(!$('#bfSince').value)return toast('请选择起始时间',true);b.disabled=true;b.textContent='读取中…';state.bf.preview=null;state.bf.finished=false;bfBox('正在读取历史消息，消息多时需要一些时间…');
+  try{const d=await api('/api/backfill/preview',{method:'POST',body:bfBody()});state.bf.preview=d.preview;state.bf.limit=d.limit;renderBackfillDialog()}
+  catch(e){bfBox(esc(e.message),true)}finally{b.disabled=false;b.textContent='预览';renderBackfillDialog()}}
+async function startBackfill(){const p=state.bf.preview;if(!p)return;
+  if(!await confirmDialog('开始补发？',`将向目标频道发送 ${p.pending} 条历史消息，名字前会带“[历史 时间]”。已发送的消息无法撤回。`,'开始补发'))return;
+  try{const d=await api('/api/backfill/start',{method:'POST',body:bfBody()});state.backfill=d.backfill;state.bf.finished=true;state.bf.preview=null;renderBackfillDialog();renderAlerts()}
+  catch(e){toast(e.message,true)}}
+let lastBackfillState='';
+async function refreshBackfill(){try{const {backfill:j}=await api('/api/backfill/status');const was=lastBackfillState;state.backfill=j;lastBackfillState=j.state;
+  if(BF_ACTIVE.includes(was)&&!BF_ACTIVE.includes(j.state)){toast(j.state==='failed'?`补发失败：${j.error}`:j.state==='cancelled'?`补发已取消，已发送 ${j.done} 条`:`补发完成，共发送 ${j.done} 条`,j.state==='failed')}
+  if($('#backfill').open)renderBackfillDialog();renderAlerts()}catch(_){}}
+$('#bfSince').addEventListener('input',()=>{state.bf.preview=null;state.bf.finished=false;$('#bfResult').classList.add('hidden');renderBackfillDialog()});
+$('#bfPreview').addEventListener('click',previewBackfill);$('#bfStart').addEventListener('click',startBackfill);
+$('#bfClose').addEventListener('click',()=>$('#backfill').close());
+$('#bfCancel').addEventListener('click',async()=>{try{await api('/api/backfill/cancel',{method:'POST'});toast('正在取消，当前这条发完后停止')}catch(e){toast(e.message,true)}refreshBackfill()});
 ['#ruleSearch','#ruleAccountFilter','#ruleProblemsOnly'].forEach(s=>$(s).addEventListener('input',renderRules));
 
 /* Accounts view */
@@ -387,6 +464,7 @@ function renderAlerts(){const d=state.status,list=[];if(d){const r=d.runtime||{}
   const dead=Object.values(r.accounts||{}).filter(a=>a.last_error);
   if(d.running&&dead.length)list.push(['bad',`${dead.length} 个账号连接异常：${dead[0].last_error}`,'show-accounts','查看']);
   if((r.dropped||0)>0&&now-(r.last_error_at||0)<3600)list.push(['warn',`有 ${num(r.dropped)} 条消息因队列已满被丢弃`,'show-logs','查看日志'])}
+  const j=state.backfill;if(j&&BF_ACTIVE.includes(j.state))list.push(['info',j.state==='planning'?`正在为来源 ${j.channel_id} 读取历史消息`:`正在补发来源 ${j.channel_id}：${num(j.done)} / ${num(j.total)}`,'show-backfill','查看'])
   const html=list.map(([cls,text,action,label])=>`<div class="alert ${cls==='warn'?'':cls}"><span>${esc(text)}</span><button class="btn" data-action="${action}">${esc(label)}</button></div>`).join('');
   if($('#alerts')._h!==html){$('#alerts').innerHTML=html;$('#alerts')._h=html}
   const ruleCount=state.rules.filter(x=>ruleHealth(x).problem).length,badge=$('#ruleProblems');badge.textContent=ruleCount;badge.classList.toggle('hidden',!ruleCount);
@@ -400,7 +478,7 @@ function renderHeader(){const d=state.status;if(!d)return;const r=d.runtime||{},
   const html=d.running?`<button class="btn" data-action="restart">重启</button><button class="btn danger" data-action="stop">停止</button>`:`<button class="btn primary" data-action="start">启动转发</button>`;
   if($('#controls')._h!==html){$('#controls').innerHTML=html;$('#controls')._h=html}
   $$('#controls .btn').forEach(b=>b.disabled=state.busy)}
-async function refreshStatus(){try{state.status=await api('/api/status');renderHeader();renderOverview();renderAlerts();updateRuleHealth();
+async function refreshStatus(){refreshBackfill();try{state.status=await api('/api/status');renderHeader();renderOverview();renderAlerts();updateRuleHealth();
     if(!document.activeElement?.closest('#accountCards'))renderAccountsIfChanged()}
   catch(e){$('#state').textContent='后台连接失败';$('#dot').className='dot bad'}}
 let accountStatusKey='';function renderAccountsIfChanged(){const key=JSON.stringify([state.status?.running,state.status?.runtime?.accounts]);if(key!==accountStatusKey){accountStatusKey=key;renderAccounts()}}
@@ -441,6 +519,7 @@ document.addEventListener('click',async e=>{
   if(action==='show-problems'){$('#ruleProblemsOnly').checked=true;renderRules();return showTab('rules')}
   if(action==='show-accounts')return showTab('accounts');
   if(action==='show-logs')return showTab('logs');
+  if(action==='show-backfill'){const j=state.backfill,r=j&&state.rules.find(x=>x.channel_id===j.channel_id&&x.account_id===j.account_id);showTab('rules');if(r&&!$('#backfill').open)openBackfill(r);return}
   if(action==='add-rule'){$('#ruleSearch').value='';$('#ruleProblemsOnly').checked=false;$('#ruleAccountFilter').value='';const r={key:state.nextKey++,account_id:state.accounts[0]?.id||'',channel_id:'',note:'',webhook_id:'',webhook_configured:false,webhook_hint:'',webhook_url:'',allow_automated:false,editing:false};state.rules.push(r);setDirty();renderRules();$(`tr[data-key="${r.key}"] .r-channel`).focus();return}
   if(action==='add-account'){const id=`account_${Date.now().toString(36)}_${Math.random().toString(36).slice(2,7)}`;state.accounts.push({id,name:'新账号',token_configured:false,token_hint:'',user_token:''});setDirty();renderAccounts();renderAccountFilter();renderRules();return}
 });
@@ -449,7 +528,8 @@ window.addEventListener('hashchange',()=>showTab(location.hash.slice(1)));
 window.addEventListener('beforeunload',e=>{if(state.dirty){e.preventDefault();e.returnValue=''}});
 showTab(location.hash.slice(1)||'overview');renderShortLog();
 loadConfig().then(()=>{refreshStatus();checkWebhooks(true)}).catch(e=>toast(e.message,true));
-setInterval(()=>{if(!document.hidden)refreshStatus()},2000);setInterval(pollLogs,1000);pollLogs();
+setInterval(()=>{if(!document.hidden)refreshStatus()},2000);
+setInterval(()=>{if(!document.hidden&&(BF_ACTIVE.includes(state.backfill?.state)||$('#backfill').open))refreshBackfill()},700);setInterval(pollLogs,1000);pollLogs();
 </script>
 </body>
 </html>

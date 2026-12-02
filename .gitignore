@@ -8,6 +8,7 @@ config.json
 runtime_status.json
 admin_state.json
 backfill_sent.json
+delivered.log
 *.log
 *.log.*
 *.pid

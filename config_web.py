@@ -246,6 +246,78 @@ def check_webhooks() -> dict:
     return results
 
 
+BACKFILL_MAX_DAYS = 30; BACKFILL_MAX_MESSAGES = 1000
+_backfill: dict = {"state": "idle"}; _backfill_lock = threading.Lock(); _backfill_cancel = threading.Event()
+_delivered_cache: dict = {}
+
+
+class BackfillRequestError(ValueError):
+    """A problem the person can fix; the message is shown as is."""
+
+
+def delivered_index():
+    """Reading every log takes a moment, so reuse the result until a file changes."""
+    from delivery_record import DELIVERED_PATH, DeliveredIndex
+    paths = [DELIVERED_PATH] + sorted(BASE_DIR.glob("forwarder.log*"))
+    key = tuple((str(path), path.stat().st_mtime_ns, path.stat().st_size) for path in paths if path.exists())
+    if _delivered_cache.get("key") != key:
+        _delivered_cache.update(key=key, index=DeliveredIndex.load(DELIVERED_PATH, paths[1:]))
+    return _delivered_cache["index"]
+
+
+def backfill_request(payload: dict) -> tuple[str, str, "datetime"]:
+    from datetime import datetime, timedelta, timezone
+    account_id = str(payload.get("account_id") or "").strip(); channel_id = str(payload.get("channel_id") or "").strip()
+    if not re.fullmatch(r"\d{1,25}", channel_id): raise BackfillRequestError("来源 ID 无效")
+    try: since = datetime.fromisoformat(str(payload.get("since") or "").replace("Z", "+00:00"))
+    except ValueError: raise BackfillRequestError("起始时间无效") from None
+    if since.tzinfo is None: raise BackfillRequestError("起始时间缺少时区")
+    now = datetime.now(timezone.utc)
+    if since >= now: raise BackfillRequestError("起始时间必须早于现在")
+    if since < now - timedelta(days=BACKFILL_MAX_DAYS, minutes=5): raise BackfillRequestError(f"最多只能补发最近 {BACKFILL_MAX_DAYS} 天的消息")
+    return account_id, channel_id, since
+
+
+def build_backfill_plan(account_id: str, channel_id: str, since):
+    """Read-only. Turns script errors into sentences the page can show."""
+    import backfill_recent
+    config = load_config_raw()
+    rules = [item for item in config.get("forward_rules", []) if str(item.get("channel_id")) == channel_id and str(item.get("account_id") or stored_accounts(config)[0]["id"]) == account_id]
+    if not rules: raise BackfillRequestError("找不到这条规则。新加或修改过的规则要先保存")
+    probe = probe_webhook(str(rules[0].get("webhook_url") or ""))
+    if not probe.get("ok") and probe.get("status") in {401, 403, 404}: raise BackfillRequestError(f"目标 Webhook 已失效（HTTP {probe['status']}），请先重新创建")
+    account_config = {**config, "forward_rules": [{**rules[0], "account_id": account_id}]}
+    if not config.get("accounts"): account_config["accounts"] = stored_accounts(config)
+    try:
+        return backfill_recent.plan_backfill(account_config, account_id, channel_id, since, delivered=delivered_index(), max_messages=BACKFILL_MAX_MESSAGES)
+    except backfill_recent.ChannelUnavailable as exc:
+        raise BackfillRequestError(f"这个账号无法读取该来源（{exc}）") from None
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise BackfillRequestError(redact(f"读取历史消息失败：{exc}")) from None
+
+
+def run_backfill_job(account_id: str, channel_id: str, since) -> None:
+    import backfill_recent
+    def update(**changes) -> None:
+        with _backfill_lock: _backfill.update(changes)
+    try:
+        plan = build_backfill_plan(account_id, channel_id, since)
+        update(state="sending", total=len(plan.messages), skipped=plan.skipped, truncated=plan.truncated)
+        done = backfill_recent.send_backfill(plan, progress=lambda index, total, _id: update(done=index), cancelled=_backfill_cancel.is_set)
+        cancelled = _backfill_cancel.is_set() and done < len(plan.messages)
+        update(state="cancelled" if cancelled else "done", done=done, finished_at=time.time())
+        audit("backfill_" + ("cancel" if cancelled else "done"), f"source={channel_id} sent={done}")
+        append_log(f"[管理端] 补发{'已取消' if cancelled else '完成'}：来源 {channel_id}，已发送 {done} 条")
+    except Exception as exc:
+        text = str(exc) if isinstance(exc, BackfillRequestError) else redact(f"{type(exc).__name__}: {exc}")
+        update(state="failed", error=text, finished_at=time.time()); audit("backfill_failed", f"source={channel_id} {text}")
+        append_log(f"[管理端] 补发失败：来源 {channel_id}：{text}")
+
+
+def backfill_status() -> dict:
+    with _backfill_lock: return dict(_backfill)
+
+
 @app.before_request
 def guard():
     if request.remote_addr not in {"127.0.0.1", "::1"}: return jsonify({"ok": False, "error": "仅允许本机访问"}), 403
@@ -291,6 +363,41 @@ def api_process(action: str):
 @app.post("/api/webhooks/check")
 def api_check_webhooks():
     return jsonify({"ok": True, "results": check_webhooks()})
+
+@app.post("/api/backfill/preview")
+def api_backfill_preview():
+    try:
+        account_id, channel_id, since = backfill_request(request.get_json(silent=True) or {})
+        return jsonify({"ok": True, "preview": build_backfill_plan(account_id, channel_id, since).summary(), "limit": BACKFILL_MAX_MESSAGES})
+    except BackfillRequestError as exc: return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.post("/api/backfill/start")
+def api_backfill_start():
+    try: account_id, channel_id, since = backfill_request(request.get_json(silent=True) or {})
+    except BackfillRequestError as exc: return jsonify({"ok": False, "error": str(exc)}), 400
+    with _backfill_lock:
+        if _backfill.get("state") in {"planning", "sending"}: return jsonify({"ok": False, "error": "已有补发任务在进行，请等它结束或取消"}), 409
+        _backfill_cancel.clear(); _backfill.clear()
+        _backfill.update(state="planning", account_id=account_id, channel_id=channel_id, since=since.isoformat(), total=0, done=0, skipped=0, truncated=False, error=None, started_at=time.time(), finished_at=None)
+    audit("backfill_start", f"source={channel_id} account={account_id} since={since.isoformat()}")
+    append_log(f"[管理端] 开始补发：来源 {channel_id}")
+    threading.Thread(target=run_backfill_job, args=(account_id, channel_id, since), daemon=True).start()
+    return jsonify({"ok": True, "backfill": backfill_status()})
+
+@app.get("/api/backfill/status")
+def api_backfill_status(): return jsonify({"ok": True, "backfill": backfill_status()})
+
+@app.post("/api/backfill/cancel")
+def api_backfill_cancel():
+    if backfill_status().get("state") not in {"planning", "sending"}: return jsonify({"ok": False, "error": "没有进行中的补发"}), 409
+    _backfill_cancel.set(); return jsonify({"ok": True})
+
+@app.get("/api/backfill/last-sent")
+def api_backfill_last_sent():
+    channel_id = str(request.args.get("channel_id") or "")
+    if not channel_id.isdigit(): return jsonify({"ok": False, "error": "来源 ID 无效"}), 400
+    last = delivered_index().last_delivered([channel_id])
+    return jsonify({"ok": True, "last_sent": last.isoformat() if last else None})
 
 @app.get("/api/logs")
 def api_logs():

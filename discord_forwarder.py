@@ -32,6 +32,7 @@ if os.name == "nt":
 import discord
 import requests
 
+import delivery_record
 from redaction import redact
 
 if os.name == "nt":
@@ -448,6 +449,10 @@ class Forwarder:
             item.next_part += 1
         logging.info("[%s] 转发成功 channel=%s message=%s parts=%d", self.settings.account_name, message.channel.id, message.id, len(item.plan))
         item.plan = None
+        try:
+            delivery_record.record(webhook_id(webhook_url), message.channel.id, message.id)
+        except OSError as exc:
+            logging.warning("无法写入送达记录，补发时可能重复发送这条消息: %s", type(exc).__name__)
 
     def _post_with_retry(self, url: str, payload: dict[str, Any], files: list[tuple[str, bytes, str]] | None = None) -> None:
         session = self._session_for(url)
@@ -577,6 +582,8 @@ def main() -> int:
         if not settings or any(not item.token for item in settings): raise RuntimeError("有 Discord 账号未配置 User Token")
         if not any(item.rules for item in settings): raise RuntimeError("没有有效的转发规则")
         setup_logging(any(item.debug for item in settings))
+        try: delivery_record.trim()
+        except OSError as exc: logging.warning("无法整理送达记录: %s", type(exc).__name__)
         asyncio.run(run_forwarders(settings))
         print("所有账号都已停止，请检查 Token", file=sys.stderr); return EXIT_ALL_ACCOUNTS_FAILED
     except KeyboardInterrupt: return 0

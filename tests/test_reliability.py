@@ -39,6 +39,8 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory(); self.addCleanup(self.folder.cleanup)
         patcher = patch.object(core, "STATUS_PATH", Path(self.folder.name) / "status.json"); patcher.start(); self.addCleanup(patcher.stop)
+        self.delivered_path = Path(self.folder.name) / "delivered.log"
+        delivered = patch.object(core.delivery_record, "DELIVERED_PATH", self.delivered_path); delivered.start(); self.addCleanup(delivered.stop)
         sleeper = patch.object(core.time, "sleep"); self.sleep = sleeper.start(); self.addCleanup(sleeper.stop)
 
     def forwarder(self, **changes):
@@ -112,6 +114,13 @@ class DeliveryTests(Base):
         forwarder._deliver(item, URL)
         contents = [call.kwargs["json"]["content"] for call in session.post.call_args_list]
         self.assertEqual(contents, ["a" * 1990, "b" * 100, "b" * 100])
+        # Only the complete delivery counts, once, so a backfill skips it.
+        self.assertEqual(self.delivered_path.read_text(encoding="utf-8"), "555 100 1\n")
+
+    def test_unwritable_delivery_record_does_not_fail_delivery(self):
+        forwarder = self.forwarder(); self.with_session(forwarder, [response(204)])
+        with patch.object(core.delivery_record, "record", side_effect=PermissionError("locked")):
+            forwarder._deliver(core.QueueItem(incoming()), URL)
 
     def test_attachment_uploaded_and_link_kept_out_of_text(self):
         forwarder = self.forwarder(); message = incoming(); message.attachments = [FakeObject(url="https://cdn.discordapp.com/a/b.png", size=3, filename="b.png", content_type="image/png")]

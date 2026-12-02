@@ -5,6 +5,7 @@ import argparse
 import json
 import sys
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -12,6 +13,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
+from delivery_record import DeliveredIndex, snowflake_at
 from discord_forwarder import is_valid_webhook_url, limit_embeds, message_content, message_sources, safe_username, split_content, webhook_id
 from redaction import redact
 
@@ -195,6 +197,140 @@ def account_token(config: dict[str, Any], rule: dict[str, Any]) -> str:
     return str((account or {}).get("user_token") or config.get("user_token") or "").strip()
 
 
+CATEGORY_TYPE = 4
+CATEGORY_CHILD_TYPES = {0, 5}
+MAX_FETCH_PER_CHANNEL = 5000
+
+
+@dataclass
+class BackfillPlan:
+    """What a backfill would send. Holds the webhook URL, so never return it to a browser as is."""
+    rule: dict[str, Any]
+    webhook_url: str
+    hook_id: str
+    source_id: str
+    is_category: bool
+    since: datetime
+    channels: list[dict[str, Any]] = field(default_factory=list)
+    messages: list[tuple[dict[str, Any], dict[str, Any]]] = field(default_factory=list)
+    skipped: int = 0
+    truncated: bool = False
+
+    def summary(self) -> dict[str, Any]:
+        times = [parse_time(message["timestamp"]) for _, message in self.messages]
+        return {"source_id": self.source_id, "is_category": self.is_category, "webhook_id": self.hook_id, "since": self.since.isoformat(),
+                "pending": len(self.messages), "skipped": self.skipped, "truncated": self.truncated,
+                "first_at": min(times).isoformat() if times else None, "last_at": max(times).isoformat() if times else None,
+                "channels": [{key: item.get(key) for key in ("id", "name", "pending", "skipped", "error")} for item in self.channels]}
+
+
+def fetch_after(session: requests.Session, channel_id: str, after_id: int, cap: int = MAX_FETCH_PER_CHANNEL) -> tuple[list[dict[str, Any]], bool]:
+    """Messages newer than after_id, oldest first. The flag says the cap cut the list short."""
+    messages: list[dict[str, Any]] = []; cursor = after_id
+    while True:
+        response = get_with_rate_limit(session, f"{API_ROOT}/channels/{channel_id}/messages", params={"limit": 100, "after": str(cursor)})
+        if response.status_code in {403, 404}:
+            raise ChannelUnavailable(f"HTTP {response.status_code}")
+        if response.status_code != 200:
+            raise RuntimeError(f"Discord history API returned HTTP {response.status_code}")
+        page = response.json()
+        if not isinstance(page, list) or not page: break
+        messages.extend(page); cursor = max(int(item["id"]) for item in page)
+        if len(messages) >= cap: messages.sort(key=lambda item: int(item["id"])); return messages[:cap], True
+        if len(page) < 100: break
+    messages.sort(key=lambda item: int(item["id"]))
+    return messages, False
+
+
+def source_channels(session: requests.Session, source_id: str) -> tuple[bool, list[dict[str, Any]]]:
+    """A category stands for its text and announcement channels; anything else is itself."""
+    response = get_with_rate_limit(session, f"{API_ROOT}/channels/{source_id}")
+    if response.status_code in {403, 404}: raise ChannelUnavailable(f"HTTP {response.status_code}")
+    if response.status_code != 200: raise RuntimeError(f"Discord channel API returned HTTP {response.status_code}")
+    info = response.json()
+    if int(info.get("type", -1)) != CATEGORY_TYPE:
+        return False, [{"id": str(info.get("id") or source_id), "name": str(info.get("name") or "")}]
+    listing = get_with_rate_limit(session, f"{API_ROOT}/guilds/{info.get('guild_id')}/channels")
+    if listing.status_code != 200: raise RuntimeError(f"Guild channels API returned HTTP {listing.status_code}")
+    children = [item for item in listing.json() if str(item.get("parent_id") or "") == str(source_id) and int(item.get("type", -1)) in CATEGORY_CHILD_TYPES]
+    children.sort(key=lambda item: (int(item.get("position", 0)), str(item.get("id"))))
+    return True, [{"id": str(item["id"]), "name": str(item.get("name") or "")} for item in children]
+
+
+def source_session(token: str) -> requests.Session:
+    session = requests.Session(); session.headers.update({"Authorization": token, "User-Agent": "Mozilla/5.0"}); return session
+
+
+def plan_backfill(config: dict[str, Any], account_id: str | None, source_id: str, since: datetime, *, session: requests.Session | None = None,
+                  sent: SentLog | None = None, delivered: DeliveredIndex | None = None, force: bool = False, max_messages: int | None = None,
+                  keep: Callable[[dict[str, Any]], bool] | None = None) -> BackfillPlan:
+    """Read-only: work out which messages since `since` still need to reach the rule's webhook."""
+    rule = find_rule(config, str(source_id), account_id)
+    webhook_url = str(rule.get("webhook_url") or "")
+    if not is_valid_webhook_url(webhook_url): raise RuntimeError("Configured webhook is invalid")
+    own_session = session is None
+    if own_session:
+        token = account_token(config, rule)
+        if not token: raise RuntimeError("User Token is missing")
+        session = source_session(token)
+    assert session is not None
+    sent = sent or SentLog(); delivered = delivered or DeliveredIndex.load()
+    plan = BackfillPlan(rule=rule, webhook_url=webhook_url, hook_id=webhook_id(webhook_url), source_id=str(source_id), is_category=False, since=since)
+    try:
+        plan.is_category, channels = source_channels(session, str(source_id))
+        me = own_user_id(session); destinations = destination_ids(config); options = config.get("options") or {}
+        after = snowflake_at(since) - 1
+        for channel in channels:
+            entry = {**channel, "pending": 0, "skipped": 0, "error": None}; plan.channels.append(entry)
+            try:
+                messages, cut = fetch_after(session, channel["id"], after)
+            except ChannelUnavailable as exc:
+                entry["error"] = f"无法读取（{exc}）"; continue
+            plan.truncated |= cut
+            for message in messages:
+                if not should_forward(message, rule, options, me, destinations) or (keep and not keep(message)): continue
+                if not force and (sent.has(plan.hook_id, str(message["id"])) or delivered.delivered(plan.hook_id, channel["id"], str(message["id"]))):
+                    entry["skipped"] += 1; plan.skipped += 1; continue
+                entry["pending"] += 1; plan.messages.append((channel, message))
+    finally:
+        if own_session: session.close()
+    plan.messages.sort(key=lambda pair: int(pair[1]["id"]))
+    if max_messages is not None and len(plan.messages) > max_messages:
+        plan.messages = plan.messages[:max_messages]; plan.truncated = True
+    return plan
+
+
+def send_backfill(plan: BackfillPlan, progress: Callable[[int, int, str], None] | None = None, cancelled: Callable[[], bool] | None = None,
+                  session: requests.Session | None = None, sent: SentLog | None = None) -> int:
+    """Send the plan oldest first. Returns how many messages were sent; raises on a webhook failure."""
+    sent = sent or SentLog(); destination = session or requests.Session(); url = webhook_wait_url(plan.webhook_url); done = 0
+    try:
+        for channel, message in plan.messages:
+            if cancelled and cancelled(): break
+            for payload in payloads_for(message):
+                if plan.is_category: payload["username"] = safe_username(f"[#{channel.get('name') or channel['id']}] {payload['username']}")
+                post_with_retry(destination, url, payload)
+            sent.add(plan.hook_id, str(message["id"])); done += 1
+            if progress: progress(done, len(plan.messages), str(message["id"]))
+    finally:
+        if session is None: destination.close()
+    return done
+
+
+def run_cli(description: str) -> int:
+    parser = argparse.ArgumentParser(description=description); parser.add_argument("source_id", help="channel or category ID from a forwarding rule"); parser.add_argument("--days", type=float, default=4); parser.add_argument("--limit", type=int); parser.add_argument("--snapshots-only", action="store_true"); parser.add_argument("--dry-run", action="store_true"); parser.add_argument("--account"); parser.add_argument("--force", action="store_true", help="send messages again even if already delivered")
+    args = parser.parse_args(); config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    since = datetime.now(timezone.utc) - timedelta(days=args.days)
+    plan = plan_backfill(config, args.account, args.source_id, since, force=args.force, keep=(lambda item: bool(item.get("message_snapshots"))) if args.snapshots_only else None)
+    if args.limit is not None: plan.messages = plan.messages[-max(args.limit, 0):]
+    for channel in plan.channels if plan.is_category else []:
+        print(f"channel_id={channel['id']} name={channel['name']!r} messages={channel['pending']} skipped={channel['skipped']}" + (f" error={channel['error']}" if channel["error"] else ""))
+    print(f"messages={len(plan.messages)} already_delivered={plan.skipped} since_utc={since:%Y-%m-%dT%H:%M:%SZ}" + (" truncated=yes" if plan.truncated else ""))
+    if args.dry_run: return 0
+    done = send_backfill(plan, progress=lambda index, total, message_id: print(f"forwarded={index}/{total} source_id={message_id}"))
+    print(f"complete={done}"); return 0
+
+
 def run_safely(function: Callable[[], int]) -> int:
     """Print failures without a traceback, which could carry a webhook URL."""
     if hasattr(sys.stdout, "reconfigure"):
@@ -207,28 +343,7 @@ def run_safely(function: Callable[[], int]) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(); parser.add_argument("channel_id"); parser.add_argument("--days", type=float, default=4); parser.add_argument("--limit", type=int); parser.add_argument("--snapshots-only", action="store_true"); parser.add_argument("--dry-run", action="store_true"); parser.add_argument("--account"); parser.add_argument("--force", action="store_true", help="send messages again even if already backfilled")
-    args = parser.parse_args(); config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    rule = find_rule(config, args.channel_id, args.account)
-    webhook_url = str(rule.get("webhook_url") or "")
-    if not is_valid_webhook_url(webhook_url): raise RuntimeError("Configured webhook is invalid")
-    token = account_token(config, rule)
-    if not token: raise RuntimeError("User Token is missing")
-    cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
-    source = requests.Session(); source.headers.update({"Authorization": token, "User-Agent": "Mozilla/5.0"})
-    sent = SentLog(); hook_id = webhook_id(webhook_url); me = own_user_id(source); destinations = destination_ids(config)
-    messages = [item for item in fetch_recent(source, args.channel_id, cutoff) if should_forward(item, rule, config.get("options") or {}, me, destinations)]
-    if args.snapshots_only: messages = [item for item in messages if item.get("message_snapshots")]
-    if not args.force: messages = [item for item in messages if not sent.has(hook_id, str(item["id"]))]
-    if args.limit is not None: messages = messages[-max(args.limit, 0):]
-    print(f"messages={len(messages)} cutoff_utc={cutoff:%Y-%m-%dT%H:%M:%SZ}")
-    if args.dry_run: source.close(); return 0
-    destination = requests.Session(); url = webhook_wait_url(webhook_url)
-    for index, message in enumerate(messages, 1):
-        for payload in payloads_for(message): post_with_retry(destination, url, payload)
-        sent.add(hook_id, str(message["id"]))
-        print(f"forwarded={index}/{len(messages)} source_id={message['id']}")
-    source.close(); destination.close(); print(f"complete={len(messages)}"); return 0
+    return run_cli("Backfill a configured channel (or category) to its webhook, skipping messages already delivered.")
 
 
 if __name__ == "__main__": raise SystemExit(run_safely(main))
