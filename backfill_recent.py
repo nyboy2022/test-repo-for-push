@@ -15,7 +15,7 @@ import requests
 
 import delivery_record
 from delivery_record import DeliveredIndex, snowflake_at
-from discord_forwarder import is_valid_webhook_url, limit_embeds, message_content, message_link, message_sources, reply_info, reply_quote, safe_username, split_content, webhook_id
+from discord_forwarder import is_valid_webhook_url, limit_embeds, message_content, message_link, lead_line, message_sources, reply_info, safe_username, split_content, webhook_id
 from redaction import redact
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -327,12 +327,13 @@ def send_backfill(plan: BackfillPlan, progress: Callable[[int, int, str], None] 
     try:
         for channel, message in plan.messages:
             if cancelled and cancelled(): break
-            quote = ""
+            link = None
             reply = reply_info(message)
             if reply:
                 target = delivery_record.find_target(plan.hook_id, reply.source_id)
                 if target and hook_info is None: hook_info = webhook_details(destination, plan.webhook_url)
-                quote = reply_quote(reply, message_link((hook_info or {}).get("guild_id"), (hook_info or {}).get("channel_id"), target))
+                link = message_link((hook_info or {}).get("guild_id"), (hook_info or {}).get("channel_id"), target)
+            quote = lead_line(reply, link, bool(plan.rule.get("mark_reply", False)))
             target_id = None
             for index, payload in enumerate(payloads_for(message, quote)):
                 if plan.is_category: payload["username"] = safe_username(f"[#{channel.get('name') or channel['id']}] {payload['username']}")

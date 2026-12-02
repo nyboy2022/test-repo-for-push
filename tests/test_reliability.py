@@ -136,6 +136,20 @@ class DeliveryTests(Base):
         self.assertTrue(session.post.call_args.kwargs["json"]["content"].startswith("> ↪ *回复的消息已删除或无法读取*\nhello"))
         session.get.assert_not_called()
 
+    def test_marked_rule_tags_standalone_messages_and_replies(self):
+        forwarder = self.forwarder(marked_channels=frozenset({100})); session = self.with_session(forwarder, [response(204), response(204)])
+        with patch.dict(core.delivery_record._targets, {}, clear=True):
+            forwarder._deliver(core.QueueItem(incoming(message_id=41)), URL)
+            forwarder._deliver(core.QueueItem(incoming(message_id=42), reply=core.ReplyInfo("41", "_forbe", "Spy 739c .90")), URL)
+        first, second = (call.kwargs["json"]["content"] for call in session.post.call_args_list)
+        self.assertEqual(first, "🟢 **新消息**\nhello")
+        self.assertEqual(second, "> 🔵 **回复** **\\_forbe**：Spy 739c .90\nhello")
+
+    def test_unmarked_rule_leaves_standalone_messages_alone(self):
+        forwarder = self.forwarder(); session = self.with_session(forwarder, [response(204)])
+        forwarder._deliver(core.QueueItem(incoming()), URL)
+        self.assertEqual(session.post.call_args.kwargs["json"]["content"], "hello")
+
     def test_gateway_reply_is_read(self):
         parent = FakeObject(id=41, author=FakeObject(display_name="_forbe"), content="Spy 739c .90 <@&5>", attachments=[], embeds=[], message_snapshots=None)
         reply = incoming(message_id=42); reply.type = core.discord.MessageType.reply; reply.message_snapshots = None

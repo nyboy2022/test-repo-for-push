@@ -73,7 +73,7 @@ def public_config() -> dict:
     rules = []
     for item in data.get("forward_rules", []):
         channel_id = str(item.get("channel_id", "")); url = str(item.get("webhook_url", ""))
-        rules.append({"account_id": str(item.get("account_id") or default_id), "channel_id": channel_id, "note": str(item.get("note", "")), "webhook_id": webhook_id_of(url), "webhook_configured": bool(url), "webhook_hint": ("••••" + url[-6:]) if url else "", "allow_automated": bool(item.get("allow_automated", False))})
+        rules.append({"account_id": str(item.get("account_id") or default_id), "channel_id": channel_id, "note": str(item.get("note", "")), "webhook_id": webhook_id_of(url), "webhook_configured": bool(url), "webhook_hint": ("••••" + url[-6:]) if url else "", "allow_automated": bool(item.get("allow_automated", False)), "mark_reply": bool(item.get("mark_reply", False))})
     primary = accounts[0]["user_token"] if accounts else ""
     return {"accounts": public_accounts, "token_configured": bool(primary), "token_hint": ("••••" + primary[-4:]) if primary else "", "forward_rules": rules, "debug": bool(data.get("debug", False)), "options": {"ignore_bots": bool(options.get("ignore_bots", True)), "max_retries": int(options.get("max_retries", 4)), "queue_size": int(options.get("queue_size", 500)), "auto_restart": bool(options.get("auto_restart", True)), "auto_start": bool(options.get("auto_start", True))}}
 
@@ -120,7 +120,7 @@ def normalize_config(payload: dict) -> dict:
         key = (account_id, channel_id)
         if channel_id <= 0 or key in seen: raise ValueError("同一账号的频道 ID 无效或重复")
         if not valid_webhook(url): raise ValueError(f"频道 {channel_id} 的 Webhook 地址无效")
-        rule = {"account_id": account_id, "channel_id": str(channel_id), "webhook_url": url, "allow_automated": bool(item.get("allow_automated", False))}
+        rule = {"account_id": account_id, "channel_id": str(channel_id), "webhook_url": url, "allow_automated": bool(item.get("allow_automated", False)), "mark_reply": bool(item.get("mark_reply", False))}
         note = str(item.get("note", "")).strip()[:60]
         if note: rule["note"] = note
         seen.add(key); rules.append(rule)

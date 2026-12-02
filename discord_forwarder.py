@@ -161,11 +161,22 @@ def reply_info(message: Any) -> ReplyInfo | None:
     return ReplyInfo(str(parent.id), author_name(parent.author), quote_text(parent))
 
 
-def reply_quote(reply: ReplyInfo, link: str | None = None) -> str:
+STANDALONE_MARK = "🟢 **新消息**"
+REPLY_MARK = "🔵 **回复**"
+
+
+def reply_quote(reply: ReplyInfo, link: str | None = None, marked: bool = False) -> str:
     jump = f" [↗ 原消息](<{link}>)" if link else ""
-    if reply.deleted or reply.missing: return f"> ↪ *回复的消息已删除或无法读取*{jump}"
+    head = f"> {REPLY_MARK} " if marked else "> ↪ "
+    if reply.deleted or reply.missing: return f"{head}*回复的消息已删除或无法读取*{jump}"
     # A name like "_forbe" or "a*b" must not switch the quote into italics.
-    return f"> ↪ **{discord.utils.escape_markdown(reply.author) or '未知'}**：{reply.text or '…'}{jump}"
+    return f"{head}**{discord.utils.escape_markdown(reply.author) or '未知'}**：{reply.text or '…'}{jump}"
+
+
+def lead_line(reply: ReplyInfo | None, link: str | None = None, marked: bool = False) -> str:
+    """The line above the copied text: the quoted reply, or on marked rules a standalone tag."""
+    if reply: return reply_quote(reply, link, marked)
+    return STANDALONE_MARK if marked else ""
 
 
 def message_link(guild_id: str | None, channel_id: str | None, message_id: str | None) -> str | None:
@@ -213,6 +224,7 @@ class Settings:
     max_retries: int
     queue_size: int
     destination_webhooks: frozenset[int] = field(default_factory=frozenset)
+    marked_channels: frozenset[int] = field(default_factory=frozenset)
 
 
 def load_all_settings() -> list[Settings]:
@@ -228,6 +240,7 @@ def load_all_settings() -> list[Settings]:
     default_id = accounts[0][0] if accounts else "default"
     rules_by_account: dict[str, dict[int, str]] = {item[0]: {} for item in accounts}
     automated_by_account: dict[str, set[int]] = {item[0]: set() for item in accounts}
+    marked_by_account: dict[str, set[int]] = {item[0]: set() for item in accounts}
     for item in data.get("forward_rules", []):
         try:
             account_id = str(item.get("account_id") or default_id).strip()
@@ -239,11 +252,14 @@ def load_all_settings() -> list[Settings]:
             rules_by_account[account_id][channel_id] = webhook_url
             if bool(item.get("allow_automated", False)):
                 automated_by_account[account_id].add(channel_id)
+            if bool(item.get("mark_reply", False)):
+                marked_by_account[account_id].add(channel_id)
     options = data.get("options") or {}
     destinations = frozenset(int(webhook_id(url)) for rules in rules_by_account.values() for url in rules.values() if webhook_id(url).isdigit())
     return [Settings(
         account_id=account_id, account_name=name or account_id, token=token, rules=rules_by_account.get(account_id, {}), automated_channels=frozenset(automated_by_account.get(account_id, set())),
         debug=bool(data.get("debug", False)), ignore_bots=bool(options.get("ignore_bots", True)), max_retries=max(0, min(int(options.get("max_retries", 4)), 10)), queue_size=max(10, min(int(options.get("queue_size", 500)), 5000)), destination_webhooks=destinations,
+        marked_channels=frozenset(marked_by_account.get(account_id, set())),
     ) for account_id, name, token in accounts]
 
 
@@ -397,6 +413,9 @@ class Forwarder:
     def _allows_automated(self, message: discord.Message) -> bool:
         return any(item in self.settings.automated_channels for item in self._source_ids(message))
 
+    def _marks(self, message: discord.Message) -> bool:
+        return any(item in self.settings.marked_channels for item in self._source_ids(message))
+
     def _remember(self, message_id: int) -> bool:
         if message_id in self.seen_set: return False
         if len(self.seen_ids) == self.seen_ids.maxlen: self.seen_set.discard(self.seen_ids[0])
@@ -513,7 +532,7 @@ class Forwarder:
         guild_name = message.guild.name if message.guild else "DM"
         username = safe_username(f"[{guild_name}] {message.author.display_name}")
         files, links = self._download_attachments(message, session)
-        quote = reply_quote(reply, self._copy_link(webhook_url, reply.source_id)) if reply else ""
+        quote = lead_line(reply, self._copy_link(webhook_url, reply.source_id) if reply else None, self._marks(message))
         content = "\n".join(part for part in (quote, message_text(message), *links) if part)
         parts = split_content(content); embeds = build_embeds(message)
         if not parts: parts = ["" if embeds or files else "*(无文字)*"]

@@ -208,6 +208,17 @@ class ReplyTests(Base):
         self.assertIn(f"555 123 {child['id']} 9002", (self.root / "delivered.log").read_text(encoding="utf-8"))
         session.get.assert_called_once()
 
+    def test_marked_rule_tags_backfilled_messages(self):
+        parent = message(snowflake(60), content="Spy 739c .90")
+        plan = backfill.BackfillPlan(rule={"mark_reply": True}, webhook_url=URL, hook_id="555", source_id="123", is_category=False, since=NOW)
+        plan.messages = [({"id": "123"}, parent), ({"id": "123"}, self.reply_message(parent, content="Trimmed"))]
+        session = MagicMock(); session.post.side_effect = [reply(200, {"id": "9001"}), reply(200, {"id": "9002"})]
+        session.get.return_value = reply(200, {"guild_id": "77", "channel_id": "88"})
+        backfill.send_backfill(plan, session=session, sent=self.sent)
+        first, second = (call.kwargs["json"]["content"] for call in session.post.call_args_list)
+        self.assertEqual(first, "🟢 **新消息**\nSpy 739c .90")
+        self.assertTrue(second.startswith("> 🔵 **回复** **user**：Spy 739c .90 [↗ 原消息]"))
+
     def test_reply_to_unknown_copy_still_quotes(self):
         parent = message(snowflake(60), content="Spy 739c .90")
         plan = backfill.BackfillPlan(rule={}, webhook_url=URL, hook_id="555", source_id="123", is_category=False, since=NOW)

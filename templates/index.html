@@ -83,8 +83,8 @@ th{font-size:12px;font-weight:550;color:var(--muted);text-align:left;padding:6px
 td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 tr:last-child td{border-bottom:0}
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
-.rule-table td:nth-child(1){width:130px}.rule-table td:nth-child(2){width:230px}.rule-table td:nth-child(4){width:88px;text-align:center}.rule-table td:nth-child(5){width:104px}
-.rule-table th:nth-child(4){text-align:center}
+.rule-table td:nth-child(1){width:130px}.rule-table td:nth-child(2){width:230px}.rule-table td:nth-child(4),.rule-table td:nth-child(5){width:80px;text-align:center}.rule-table td:nth-child(6){width:104px}
+.rule-table th:nth-child(4),.rule-table th:nth-child(5){text-align:center}
 .rule-table input.note{margin-top:5px;font-size:12px;min-height:28px;padding:3px 8px}
 .hook-line{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-height:34px}
 .hook-name{font-weight:550;overflow-wrap:anywhere}
@@ -142,7 +142,7 @@ input[type=datetime-local]{width:100%;background:var(--surface);border:1px solid
 .bf-box.bad{background:var(--bad-soft);color:var(--bad);border-color:transparent}
 .bf-box ul{margin:8px 0 0;padding-left:18px;max-height:140px;overflow:auto}
 .bf-box progress{width:100%;height:8px;margin-top:8px;accent-color:var(--accent)}
-.rule-table td:nth-child(5){white-space:nowrap}
+.rule-table td:nth-child(6){white-space:nowrap}
 .rule-actions{display:flex;gap:2px;justify-content:flex-end}
 
 @media (max-width:860px){
@@ -206,7 +206,7 @@ input[type=datetime-local]{width:100%;background:var(--surface);border:1px solid
         <button class="btn primary" data-action="add-rule">添加规则</button>
       </div>
       <div class="table-wrap"><table class="rule-table">
-        <thead><tr><th>账号</th><th>来源频道或分类 ID</th><th>目标 Webhook</th><th title="转发机器人和 Webhook 发出的消息">自动消息</th><th></th></tr></thead>
+        <thead><tr><th>账号</th><th>来源频道或分类 ID</th><th>目标 Webhook</th><th title="转发机器人和 Webhook 发出的消息">自动消息</th><th title="在转发的消息前标出“🟢 新消息”或“🔵 回复”">标记回复</th><th></th></tr></thead>
         <tbody id="ruleRows"></tbody>
       </table></div>
       <div id="ruleEmpty" class="empty hidden">没有符合条件的规则</div>
@@ -323,7 +323,7 @@ function validate(){
   return''}
 async function saveConfig(){const problem=validate();if(problem){showTab('rules');return toast(problem,true)}
   const body={accounts:state.accounts.map(a=>({id:a.id,name:a.name.trim(),user_token:a.user_token.trim()})),
-    forward_rules:state.rules.map(r=>({account_id:r.account_id,channel_id:r.channel_id.trim(),note:r.note,webhook_url:r.webhook_url.trim(),allow_automated:r.allow_automated})),
+    forward_rules:state.rules.map(r=>({account_id:r.account_id,channel_id:r.channel_id.trim(),note:r.note,webhook_url:r.webhook_url.trim(),allow_automated:r.allow_automated,mark_reply:!!r.mark_reply})),
     debug:$('#debug').checked,options:{ignore_bots:$('#ignoreBots').checked,auto_restart:$('#autoRestart').checked,auto_start:$('#autoStart').checked,max_retries:+$('#maxRetries').value,queue_size:+$('#queueSize').value}};
   try{await api('/api/config',{method:'PUT',body:JSON.stringify(body)});await loadConfig();toast('配置已保存');refreshStatus();checkWebhooks(true)}catch(e){toast(e.message,true)}}
 
@@ -354,13 +354,14 @@ function renderRules(){const rows=visibleRules(),options=id=>state.accounts.map(
     <td data-label="来源频道或分类 ID"><input type="text" class="r-channel mono ${r.channel_id&&!/^\d+$/.test(r.channel_id)?'invalid':''}" inputmode="numeric" value="${esc(r.channel_id)}" placeholder="例如 123456789012345678" aria-label="来源 ID"><input type="text" class="note r-note" maxlength="60" value="${esc(r.note)}" placeholder="备注（可选）" aria-label="备注"></td>
     <td data-label="目标 Webhook"><div class="r-health ${showInput?'hidden':''}">${healthHtml(r)}</div>${showInput?`<input type="password" class="r-hook" autocomplete="off" value="${esc(r.webhook_url)}" placeholder="粘贴 Webhook URL" aria-label="Webhook URL">${r.webhook_configured?`<button class="link" data-rule-action="cancel-hook" style="margin-top:4px">保留现有的 ${esc(r.webhook_hint)}</button>`:''}`:''}</td>
     <td data-label="转发机器人和 Webhook 消息"><input type="checkbox" class="r-auto" ${r.allow_automated?'checked':''} aria-label="转发自动消息"></td>
+    <td data-label="标记新消息和回复"><input type="checkbox" class="r-mark" ${r.mark_reply?'checked':''} aria-label="标记新消息和回复" title="在转发的消息前标出“🟢 新消息”或“🔵 回复”"></td>
     <td><div class="rule-actions">${(()=>{const why=backfillBlocker(r);return`<button class="btn ghost" data-rule-action="backfill" ${why?`disabled title="${esc(why)}"`:'title="补发这个来源的历史消息"'}>补发</button>`})()}<button class="btn ghost" data-rule-action="remove" title="删除规则" aria-label="删除规则">✕</button></div></td></tr>`}).join('');
   $('#ruleEmpty').classList.toggle('hidden',rows.length>0)}
 function ruleFromEvent(e){const row=e.target.closest('tr[data-key]');return row&&state.rules.find(r=>r.key===+row.dataset.key)}
 function updateRuleHealth(){$$('#ruleRows tr[data-key]').forEach(row=>{const r=state.rules.find(x=>x.key===+row.dataset.key),box=row.querySelector('.r-health');if(!r||!box)return;const html=healthHtml(r);if(box._html!==html){box.innerHTML=html;box._html=html}})}
 $('#ruleRows').addEventListener('input',e=>{const r=ruleFromEvent(e);if(!r)return;const t=e.target;
   if(t.matches('.r-channel')){r.channel_id=t.value.trim();t.classList.toggle('invalid',!!r.channel_id&&!/^\d+$/.test(r.channel_id))}
-  else if(t.matches('.r-note'))r.note=t.value;else if(t.matches('.r-hook'))r.webhook_url=t.value;else if(t.matches('.r-auto'))r.allow_automated=t.checked;else if(t.matches('.r-account'))r.account_id=t.value;else return;setDirty()});
+  else if(t.matches('.r-note'))r.note=t.value;else if(t.matches('.r-hook'))r.webhook_url=t.value;else if(t.matches('.r-auto'))r.allow_automated=t.checked;else if(t.matches('.r-mark'))r.mark_reply=t.checked;else if(t.matches('.r-account'))r.account_id=t.value;else return;setDirty()});
 $('#ruleRows').addEventListener('click',e=>{const action=e.target.dataset.ruleAction;if(!action)return;const r=ruleFromEvent(e);if(!r)return;
   if(action==='remove'){state.rules=state.rules.filter(x=>x!==r);setDirty()}
   if(action==='edit-hook'){r.editing=true}
@@ -520,7 +521,7 @@ document.addEventListener('click',async e=>{
   if(action==='show-accounts')return showTab('accounts');
   if(action==='show-logs')return showTab('logs');
   if(action==='show-backfill'){const j=state.backfill,r=j&&state.rules.find(x=>x.channel_id===j.channel_id&&x.account_id===j.account_id);showTab('rules');if(r&&!$('#backfill').open)openBackfill(r);return}
-  if(action==='add-rule'){$('#ruleSearch').value='';$('#ruleProblemsOnly').checked=false;$('#ruleAccountFilter').value='';const r={key:state.nextKey++,account_id:state.accounts[0]?.id||'',channel_id:'',note:'',webhook_id:'',webhook_configured:false,webhook_hint:'',webhook_url:'',allow_automated:false,editing:false};state.rules.push(r);setDirty();renderRules();$(`tr[data-key="${r.key}"] .r-channel`).focus();return}
+  if(action==='add-rule'){$('#ruleSearch').value='';$('#ruleProblemsOnly').checked=false;$('#ruleAccountFilter').value='';const r={key:state.nextKey++,account_id:state.accounts[0]?.id||'',channel_id:'',note:'',webhook_id:'',webhook_configured:false,webhook_hint:'',webhook_url:'',allow_automated:false,mark_reply:false,editing:false};state.rules.push(r);setDirty();renderRules();$(`tr[data-key="${r.key}"] .r-channel`).focus();return}
   if(action==='add-account'){const id=`account_${Date.now().toString(36)}_${Math.random().toString(36).slice(2,7)}`;state.accounts.push({id,name:'新账号',token_configured:false,token_hint:'',user_token:''});setDirty();renderAccounts();renderAccountFilter();renderRules();return}
 });
 ['#debug','#ignoreBots','#autoRestart','#autoStart','#maxRetries','#queueSize'].forEach(s=>$(s).addEventListener('input',()=>setDirty()));

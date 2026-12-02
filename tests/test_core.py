@@ -42,6 +42,14 @@ class CoreTests(unittest.TestCase):
             path = Path(directory) / "config.json"; path.write_text(json.dumps(payload), encoding="utf-8")
             with patch.object(core, "CONFIG_PATH", path): settings = core.load_settings()
         self.assertEqual(settings.automated_channels, frozenset({123}))
+        self.assertEqual(settings.marked_channels, frozenset())
+
+    def test_load_settings_marks_per_rule(self):
+        payload = {"user_token": "x" * 40, "forward_rules": [{"channel_id": "123", "webhook_url": "https://discord.com/api/webhooks/1/key", "mark_reply": True}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"; path.write_text(json.dumps(payload), encoding="utf-8")
+            with patch.object(core, "CONFIG_PATH", path): settings = core.load_settings()
+        self.assertEqual(settings.marked_channels, frozenset({123}))
     def test_ca_bundle_path_is_ascii_on_windows(self):
         if core.os.name == "nt":
             self.assertTrue(str(core.certifi.where()).isascii())

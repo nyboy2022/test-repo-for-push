@@ -52,9 +52,10 @@ class WebTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"; path.write_text(json.dumps(payload), encoding="utf-8")
             with patch.object(web, "CONFIG_PATH", path):
-                result = web.normalize_config({"user_token": "", "forward_rules": [{"channel_id": "123", "webhook_url": "", "allow_automated": True}]})
+                result = web.normalize_config({"user_token": "", "forward_rules": [{"channel_id": "123", "webhook_url": "", "allow_automated": True, "mark_reply": True}]})
         self.assertEqual(result["forward_rules"][0]["webhook_url"], url)
         self.assertTrue(result["forward_rules"][0]["allow_automated"])
+        self.assertTrue(result["forward_rules"][0]["mark_reply"])
 
     def test_multiple_accounts_preserve_tokens_and_allow_same_channel(self):
         payload = {"accounts": [{"id": "one", "name": "一号", "user_token": "a" * 40}, {"id": "two", "name": "二号", "user_token": "b" * 40}], "forward_rules": [{"account_id": "one", "channel_id": "123", "webhook_url": "https://discord.com/api/webhooks/1/key"}, {"account_id": "two", "channel_id": "123", "webhook_url": "https://discord.com/api/webhooks/2/key"}]}
