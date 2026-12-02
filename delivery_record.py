@@ -17,7 +17,8 @@ BASE_DIR = Path(__file__).resolve().parent
 DELIVERED_PATH = BASE_DIR / "delivered.log"
 DISCORD_EPOCH_MS = 1420070400000
 RETENTION_DAYS = 60
-_LINE = re.compile(r"^(\d+) (\d+) (\d+)$")
+# webhook ID, source channel, source message, and (when known) the copy's message ID in the destination.
+_LINE = re.compile(r"^(\d+) (\d+) (\d+)(?: (\d+))?$")
 # Lines the forwarder logged before delivered.log existed; they carry no webhook ID.
 _LOG_LINE = re.compile(r"转发成功 channel=(\d+) message=(\d+)")
 _lock = threading.Lock()
@@ -32,11 +33,30 @@ def snowflake_at(moment: datetime) -> int:
     return max(0, int(moment.timestamp() * 1000) - DISCORD_EPOCH_MS) << 22
 
 
-def record(hook_id: str, channel_id: int | str, message_id: int | str, path: Path | None = None) -> None:
+_targets: dict[tuple[str, str], str] = {}
+
+
+def record(hook_id: str, channel_id: int | str, message_id: int | str, path: Path | None = None, target_id: int | str | None = None) -> None:
     """Append one delivery. Raises OSError; the caller decides how loudly to complain."""
     if not hook_id: return
+    if target_id: _targets[(str(hook_id), str(message_id))] = str(target_id)
     with _lock, (path or DELIVERED_PATH).open("a", encoding="utf-8") as handle:
-        handle.write(f"{hook_id} {channel_id} {message_id}\n")
+        handle.write(f"{hook_id} {channel_id} {message_id}" + (f" {target_id}" if target_id else "") + "\n")
+
+
+def find_target(hook_id: str, message_id: int | str) -> str | None:
+    """The destination copy of a source message, so a reply can link to it."""
+    return _targets.get((str(hook_id), str(message_id)))
+
+
+def load_targets(path: Path | None = None) -> int:
+    """Remember destination copies across restarts. Returns how many are known."""
+    try: lines = (path or DELIVERED_PATH).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError: return len(_targets)
+    for line in lines:
+        match = _LINE.match(line)
+        if match and match.group(4): _targets[(match.group(1), match.group(3))] = match.group(4)
+    return len(_targets)
 
 
 def trim(path: Path | None = None, days: int = RETENTION_DAYS, now: float | None = None) -> int:

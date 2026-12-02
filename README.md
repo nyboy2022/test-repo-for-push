@@ -14,6 +14,7 @@ Forward messages from channels in other Discord servers that your Discord accoun
 - 每个目标 Webhook 有独立队列，一个目标出问题不会拖慢其他目标
 - 临时错误自动重试且不重发已送达的分段；404 这类错误不做无效重试
 - 8 MB 以内的附件重新上传，避免 Discord 链接过期；更大的附件发送链接
+- 回复消息会在上方引用被回复的原文，并附上跳转到目标频道里那条副本的链接（Webhook 不能发送真正的回复）
 - 账号断线自动重连，转发进程异常退出自动重启，防止循环转发和重复运行
 - 日志自动轮转，日志、状态文件和页面都隐藏 Webhook 密钥和 Token
 - 仅监听本机的管理后台：查看状态、编辑规则和账号、检测 Webhook、查看日志

@@ -117,6 +117,34 @@ class DeliveryTests(Base):
         # Only the complete delivery counts, once, so a backfill skips it.
         self.assertEqual(self.delivered_path.read_text(encoding="utf-8"), "555 100 1\n")
 
+    def test_reply_is_quoted_with_link_to_earlier_copy(self):
+        forwarder = self.forwarder(); session = self.with_session(forwarder, [response(200, body={"id": "9002"})])
+        session.get.return_value = response(200, body={"guild_id": "77", "channel_id": "88"})
+        with patch.dict(core.delivery_record._targets, {("555", "41"): "9001"}, clear=True):
+            item = core.QueueItem(incoming(message_id=42), reply=core.ReplyInfo("41", "_forbe", "Spy 739c .90"))
+            forwarder._deliver(item, URL)
+            self.assertEqual(core.delivery_record.find_target("555", "42"), "9002")
+        sent = session.post.call_args
+        self.assertEqual(sent.kwargs["json"]["content"], "> ↪ **\\_forbe**：Spy 739c .90 [↗ 原消息](<https://discord.com/channels/77/88/9001>)\nhello")
+        self.assertTrue(sent.args[0].endswith("?wait=true"))
+        self.assertEqual(self.delivered_path.read_text(encoding="utf-8"), "555 100 42 9002\n")
+
+    def test_reply_without_earlier_copy_is_quoted_without_link(self):
+        forwarder = self.forwarder(); session = self.with_session(forwarder, [response(204)])
+        with patch.dict(core.delivery_record._targets, {}, clear=True):
+            forwarder._deliver(core.QueueItem(incoming(), reply=core.ReplyInfo("41", deleted=True)), URL)
+        self.assertTrue(session.post.call_args.kwargs["json"]["content"].startswith("> ↪ *回复的消息已删除或无法读取*\nhello"))
+        session.get.assert_not_called()
+
+    def test_gateway_reply_is_read(self):
+        parent = FakeObject(id=41, author=FakeObject(display_name="_forbe"), content="Spy 739c .90 <@&5>", attachments=[], embeds=[], message_snapshots=None)
+        reply = incoming(message_id=42); reply.type = core.discord.MessageType.reply; reply.message_snapshots = None
+        reply.reference = FakeObject(message_id=41, resolved=parent, cached_message=None)
+        info = core.reply_info(reply)
+        self.assertEqual((info.source_id, info.author, info.text), ("41", "_forbe", "Spy 739c .90"))
+        reply.reference = FakeObject(message_id=41, resolved=None, cached_message=None)
+        self.assertTrue(core.reply_info(reply).missing)
+
     def test_unwritable_delivery_record_does_not_fail_delivery(self):
         forwarder = self.forwarder(); self.with_session(forwarder, [response(204)])
         with patch.object(core.delivery_record, "record", side_effect=PermissionError("locked")):

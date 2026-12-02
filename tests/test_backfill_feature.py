@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import backfill_recent as backfill
 import config_web as web
 import delivery_record as record
+import discord_forwarder as core
 
 SECRET = "SuperSecretWebhookValue-123"
 URL = f"https://discord.com/api/webhooks/555/{SECRET}"
@@ -59,6 +60,8 @@ class Base(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory(); self.addCleanup(self.folder.cleanup); self.root = Path(self.folder.name)
         self.sent = backfill.SentLog(self.root / "sent.json")
         sleeper = patch.object(backfill.time, "sleep"); sleeper.start(); self.addCleanup(sleeper.stop)
+        delivered = patch.object(record, "DELIVERED_PATH", self.root / "delivered.log"); delivered.start(); self.addCleanup(delivered.stop)
+        targets = patch.dict(record._targets, clear=True); targets.start(); self.addCleanup(targets.stop)
 
 
 class SnowflakeTests(unittest.TestCase):
@@ -168,6 +171,51 @@ class SendTests(Base):
         session = MagicMock(); session.post.return_value = reply(404)
         with self.assertRaises(RuntimeError): backfill.send_backfill(self.make_plan(2), session=session, sent=self.sent)
         self.assertFalse(self.sent.has("555", snowflake(100)))
+
+
+class ReplyTests(Base):
+    def reply_message(self, parent, **changes):
+        item = message(snowflake(50), type=19, message_reference={"message_id": parent["id"] if parent else snowflake(60)}, referenced_message=parent)
+        item.update(changes); return item
+
+    def test_reply_info_from_rest_message(self):
+        parent = message(snowflake(60), content="Spy 739c .90 <@&1372> <@&9475>")
+        info = core.reply_info(self.reply_message(parent))
+        self.assertEqual((info.source_id, info.author, info.text), (parent["id"], "user", "Spy 739c .90"))
+        self.assertTrue(core.reply_info(self.reply_message(None)).deleted)
+        self.assertIsNone(core.reply_info(message(snowflake(50))))
+        self.assertIsNone(core.reply_info(self.reply_message(parent, message_snapshots=[{"message": {"content": "x"}}])))
+
+    def test_quote_is_one_short_line(self):
+        parent = message(snowflake(60), content="a\n" + "b" * 300)
+        text = core.quote_text(parent)
+        self.assertNotIn("\n", text); self.assertEqual(len(text), core.REPLY_QUOTE_LIMIT); self.assertTrue(text.endswith("…"))
+        self.assertEqual(core.quote_text(message(snowflake(60), content="", attachments=[{"url": "https://cdn.discordapp.com/a.png"}])), "[附件]")
+        self.assertEqual(core.reply_quote(core.ReplyInfo("1", "_forbe", "Spy 739c .90"), "https://discord.com/channels/1/2/3"), "> ↪ **\\_forbe**：Spy 739c .90 [↗ 原消息](<https://discord.com/channels/1/2/3>)")
+
+    def test_backfill_reply_quotes_and_links_earlier_copy(self):
+        parent = message(snowflake(60), content="Spy 739c .90 <@&1372>")
+        child = self.reply_message(parent, content="Trimmed at 1.00 <@&1372>")
+        plan = backfill.BackfillPlan(rule={}, webhook_url=URL, hook_id="555", source_id="123", is_category=False, since=NOW)
+        plan.messages = [({"id": "123"}, parent), ({"id": "123"}, child)]
+        session = MagicMock(); session.post.side_effect = [reply(200, {"id": "9001"}), reply(200, {"id": "9002"})]
+        session.get.return_value = reply(200, {"guild_id": "77", "channel_id": "88"})
+        backfill.send_backfill(plan, session=session, sent=self.sent)
+        first, second = (call.kwargs["json"]["content"] for call in session.post.call_args_list)
+        self.assertFalse(first.startswith(">"))
+        self.assertTrue(second.startswith("> ↪ **user**：Spy 739c .90 [↗ 原消息](<https://discord.com/channels/77/88/9001>)\nTrimmed at 1.00"))
+        self.assertIn("wait=true", session.post.call_args.args[0])
+        self.assertIn(f"555 123 {child['id']} 9002", (self.root / "delivered.log").read_text(encoding="utf-8"))
+        session.get.assert_called_once()
+
+    def test_reply_to_unknown_copy_still_quotes(self):
+        parent = message(snowflake(60), content="Spy 739c .90")
+        plan = backfill.BackfillPlan(rule={}, webhook_url=URL, hook_id="555", source_id="123", is_category=False, since=NOW)
+        plan.messages = [({"id": "123"}, self.reply_message(parent))]
+        session = MagicMock(); session.post.return_value = reply(200, {"id": "1"})
+        backfill.send_backfill(plan, session=session, sent=self.sent)
+        content = session.post.call_args.kwargs["json"]["content"]
+        self.assertTrue(content.startswith("> ↪ **user**：Spy 739c .90\n")); session.get.assert_not_called()
 
 
 class EndpointTests(unittest.TestCase):

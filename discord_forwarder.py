@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import certifi
 
@@ -116,6 +116,67 @@ def message_text(message: Any) -> str:
 
 def message_attachments(message: Any) -> list[Any]:
     return [item for source in message_sources(message) for item in (_get(source, "attachments") or []) if _get(item, "url")]
+
+
+REPLY_QUOTE_LIMIT = 120
+_ROLE_MENTION = re.compile(r"\s*<@&\d+>")
+
+
+@dataclass
+class ReplyInfo:
+    """What a reply answers. Webhooks cannot send real replies, so the copy quotes it instead."""
+    source_id: str
+    author: str = ""
+    text: str = ""
+    deleted: bool = False
+    missing: bool = False
+
+
+def quote_text(parent: Any) -> str:
+    """One short line: roles from the source server mean nothing in the destination, so they go."""
+    text = " ".join(_ROLE_MENTION.sub("", message_text(parent)).split())
+    if not text: text = "[附件]" if message_attachments(parent) else "[嵌入内容]" if _get(parent, "embeds") else ""
+    return text if len(text) <= REPLY_QUOTE_LIMIT else text[:REPLY_QUOTE_LIMIT - 1] + "…"
+
+
+def author_name(author: Any) -> str:
+    if isinstance(author, dict): return str(author.get("global_name") or author.get("username") or "")
+    return str(getattr(author, "display_name", "") or getattr(author, "name", "") or "")
+
+
+def reply_info(message: Any) -> ReplyInfo | None:
+    """Works for gateway messages and for REST message dicts. Forwards are not replies."""
+    if _get(message, "message_snapshots"): return None
+    if isinstance(message, dict):
+        reference = message.get("message_reference") or {}
+        if int(message.get("type") or 0) != 19 or not reference.get("message_id"): return None
+        parent = message.get("referenced_message")
+        if not parent: return ReplyInfo(str(reference["message_id"]), deleted=True)
+        return ReplyInfo(str(parent.get("id")), author_name(parent.get("author")), quote_text(parent))
+    reference = getattr(message, "reference", None)
+    if reference is None or getattr(reference, "message_id", None) is None or getattr(message, "type", None) != discord.MessageType.reply: return None
+    parent = getattr(reference, "resolved", None) or getattr(reference, "cached_message", None)
+    if isinstance(parent, discord.DeletedReferencedMessage): return ReplyInfo(str(reference.message_id), deleted=True)
+    if parent is None: return ReplyInfo(str(reference.message_id), missing=True)
+    return ReplyInfo(str(parent.id), author_name(parent.author), quote_text(parent))
+
+
+def reply_quote(reply: ReplyInfo, link: str | None = None) -> str:
+    jump = f" [↗ 原消息](<{link}>)" if link else ""
+    if reply.deleted or reply.missing: return f"> ↪ *回复的消息已删除或无法读取*{jump}"
+    # A name like "_forbe" or "a*b" must not switch the quote into italics.
+    return f"> ↪ **{discord.utils.escape_markdown(reply.author) or '未知'}**：{reply.text or '…'}{jump}"
+
+
+def message_link(guild_id: str | None, channel_id: str | None, message_id: str | None) -> str | None:
+    return f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}" if guild_id and channel_id and message_id else None
+
+
+def webhook_wait_url(url: str) -> str:
+    """wait=true makes Discord return the created message, whose ID later replies link to."""
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True)); query["wait"] = "true"
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
 def message_content(message: Any) -> str:
@@ -280,6 +341,8 @@ class QueueItem:
     message: Any
     next_part: int = 0
     plan: list[tuple[dict[str, Any], list[tuple[str, bytes, str]], str]] | None = None
+    reply: ReplyInfo | None = None
+    target_id: str | None = None
 
 
 class Forwarder:
@@ -287,6 +350,7 @@ class Forwarder:
         self.settings = settings; self.state = state or RuntimeState([settings])
         self.queues: dict[str, asyncio.Queue[QueueItem]] = {}; self.workers: dict[str, asyncio.Task] = {}; self.sessions: dict[str, requests.Session] = {}
         self.seen_ids: deque[int] = deque(maxlen=5000); self.seen_set: set[int] = set()
+        self.webhook_info: dict[str, dict[str, str]] = {}
         self._reconnect_delay = RECONNECT_BASE_DELAY
         self._new_client()
 
@@ -360,13 +424,29 @@ class Forwarder:
         if source_webhook and not allow_automated: return
         if self.settings.ignore_bots and getattr(message.author, "bot", False) and not allow_automated: return
         if not self._remember(int(message.id)): return
+        item = QueueItem(message, reply=await self._reply_for(message))
         try:
-            self._queue_for(webhook_url).put_nowait(QueueItem(message)); self.state.queue_depth += 1
+            self._queue_for(webhook_url).put_nowait(item); self.state.queue_depth += 1
         except asyncio.QueueFull:
             hook_id = webhook_id(webhook_url)
             self.state.dropped += 1; self.state.last_error = f"Webhook {hook_id} 的转发队列已满"; self.state.last_error_at = time.time()
             logging.error("Webhook %s 队列已满，丢弃消息 %s", hook_id, message.id)
         self.state.write()
+
+    async def _reply_for(self, message: discord.Message) -> ReplyInfo | None:
+        """The gateway usually includes the replied-to message; fetch it only when it did not."""
+        try:
+            reply = reply_info(message)
+        except Exception:
+            logging.debug("无法读取回复信息", exc_info=True); return None
+        if reply is None or not reply.missing: return reply
+        try:
+            parent = await message.channel.fetch_message(int(reply.source_id))
+            return ReplyInfo(str(parent.id), author_name(parent.author), quote_text(parent))
+        except discord.NotFound:
+            return ReplyInfo(reply.source_id, deleted=True)
+        except Exception as exc:
+            logging.debug("无法获取被回复的消息 %s: %s", reply.source_id, type(exc).__name__); return reply
 
     async def _worker(self, webhook_url: str, queue: asyncio.Queue[QueueItem]) -> None:
         while True:
@@ -413,11 +493,28 @@ class Forwarder:
             files.append((str(_get(attachment, "filename") or f"file{len(files)}"), data, str(_get(attachment, "content_type") or "application/octet-stream")))
         return files, links
 
-    def _build_plan(self, message: discord.Message, session: requests.Session) -> list[tuple[dict[str, Any], list[tuple[str, bytes, str]], str]]:
+    def _copy_link(self, webhook_url: str, source_id: str) -> str | None:
+        """Link to our copy of a message in the destination channel, if we forwarded it."""
+        target = delivery_record.find_target(webhook_id(webhook_url), source_id)
+        if not target: return None
+        info = self.webhook_info.get(webhook_url)
+        if info is None:
+            info = {}
+            try:
+                # GET only reads the webhook's details; nothing is posted.
+                response = self._session_for(webhook_url).get(webhook_url, timeout=(5, 10))
+                if response.status_code == 200: data = response.json(); info = {"guild_id": str(data.get("guild_id") or ""), "channel_id": str(data.get("channel_id") or "")}
+            except (requests.RequestException, ValueError, AttributeError):
+                pass
+            if info: self.webhook_info[webhook_url] = info
+        return message_link(info.get("guild_id"), info.get("channel_id"), target)
+
+    def _build_plan(self, message: discord.Message, session: requests.Session, webhook_url: str = "", reply: ReplyInfo | None = None) -> list[tuple[dict[str, Any], list[tuple[str, bytes, str]], str]]:
         guild_name = message.guild.name if message.guild else "DM"
         username = safe_username(f"[{guild_name}] {message.author.display_name}")
         files, links = self._download_attachments(message, session)
-        content = "\n".join(part for part in (message_text(message), *links) if part)
+        quote = reply_quote(reply, self._copy_link(webhook_url, reply.source_id)) if reply else ""
+        content = "\n".join(part for part in (quote, message_text(message), *links) if part)
         parts = split_content(content); embeds = build_embeds(message)
         if not parts: parts = ["" if embeds or files else "*(无文字)*"]
         # The original links are the fallback for a destination that rejects the upload size.
@@ -431,12 +528,13 @@ class Forwarder:
 
     def _deliver(self, item: QueueItem, webhook_url: str) -> None:
         session = self._session_for(webhook_url); message = item.message
-        if item.plan is None: item.plan = self._build_plan(message, session)
+        if item.plan is None: item.plan = self._build_plan(message, session, webhook_url, item.reply)
         # next_part lets a later round resume without re-sending parts that already arrived.
         while item.next_part < len(item.plan):
             payload, files, fallback = item.plan[item.next_part]
             try:
-                self._post_with_retry(webhook_url, payload, files)
+                created = self._post_with_retry(webhook_url, payload, files)
+                if item.next_part == 0 and created.get("id"): item.target_id = str(created["id"])
             except WebhookError as exc:
                 if exc.status != 413 or not files: raise
                 logging.warning("[%s] 附件超过目标服务器限制，改为发送链接 message=%s", self.settings.account_name, message.id)
@@ -450,18 +548,19 @@ class Forwarder:
         logging.info("[%s] 转发成功 channel=%s message=%s parts=%d", self.settings.account_name, message.channel.id, message.id, len(item.plan))
         item.plan = None
         try:
-            delivery_record.record(webhook_id(webhook_url), message.channel.id, message.id)
+            delivery_record.record(webhook_id(webhook_url), message.channel.id, message.id, target_id=item.target_id)
         except OSError as exc:
             logging.warning("无法写入送达记录，补发时可能重复发送这条消息: %s", type(exc).__name__)
 
-    def _post_with_retry(self, url: str, payload: dict[str, Any], files: list[tuple[str, bytes, str]] | None = None) -> None:
-        session = self._session_for(url)
+    def _post_with_retry(self, url: str, payload: dict[str, Any], files: list[tuple[str, bytes, str]] | None = None) -> dict[str, Any]:
+        """Returns the created message (Discord sends it because of wait=true), or {} if it cannot be read."""
+        session = self._session_for(url); post_url = webhook_wait_url(url)
         request: dict[str, Any] = {"data": {"payload_json": json.dumps(payload)}, "files": [(f"files[{index}]", item) for index, item in enumerate(files)]} if files else {"json": payload}
         last_error = "超过重试次数"; last_status: int | None = None
         for attempt in range(self.settings.max_retries + 1):
             backoff = min(2 ** attempt, 15) if attempt < self.settings.max_retries else 0
             try:
-                response = session.post(url, timeout=(5, 60 if files else 15), **request)
+                response = session.post(post_url, timeout=(5, 60 if files else 15), **request)
             except requests.RequestException as exc:
                 last_error = redact(f"{type(exc).__name__}: {exc}"); last_status = None
                 time.sleep(backoff); continue
@@ -475,7 +574,11 @@ class Forwarder:
             if status >= 400:
                 # Retrying cannot fix a deleted webhook or a rejected payload.
                 raise WebhookError(f"Webhook 返回 HTTP {status}", status, permanent=status != 408)
-            return
+            try:
+                created = response.json()
+                return created if isinstance(created, dict) else {}
+            except (ValueError, AttributeError):
+                return {}
         raise WebhookError(f"Webhook 投递失败: {last_error}", last_status)
 
     @staticmethod
@@ -582,7 +685,7 @@ def main() -> int:
         if not settings or any(not item.token for item in settings): raise RuntimeError("有 Discord 账号未配置 User Token")
         if not any(item.rules for item in settings): raise RuntimeError("没有有效的转发规则")
         setup_logging(any(item.debug for item in settings))
-        try: delivery_record.trim()
+        try: delivery_record.trim(); delivery_record.load_targets()
         except OSError as exc: logging.warning("无法整理送达记录: %s", type(exc).__name__)
         asyncio.run(run_forwarders(settings))
         print("所有账号都已停止，请检查 Token", file=sys.stderr); return EXIT_ALL_ACCOUNTS_FAILED

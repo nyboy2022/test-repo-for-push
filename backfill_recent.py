@@ -13,8 +13,9 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
+import delivery_record
 from delivery_record import DeliveredIndex, snowflake_at
-from discord_forwarder import is_valid_webhook_url, limit_embeds, message_content, message_sources, safe_username, split_content, webhook_id
+from discord_forwarder import is_valid_webhook_url, limit_embeds, message_content, message_link, message_sources, reply_info, reply_quote, safe_username, split_content, webhook_id
 from redaction import redact
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -78,7 +79,8 @@ def _retry_delay(response: requests.Response) -> float:
     except (ValueError, AttributeError, TypeError): return 1.0
 
 
-def post_with_retry(session: requests.Session, url: str, payload: dict[str, Any], retries: int = 5) -> None:
+def post_with_retry(session: requests.Session, url: str, payload: dict[str, Any], retries: int = 5) -> dict[str, Any]:
+    """Returns the created message when the URL asks for it (wait=true), otherwise {}."""
     for attempt in range(retries + 1):
         try:
             response = session.post(url, json=payload, timeout=(5, 20))
@@ -90,7 +92,11 @@ def post_with_retry(session: requests.Session, url: str, payload: dict[str, Any]
         if response.status_code >= 500 and attempt < retries:
             time.sleep(min(2 ** attempt, 15)); continue
         if 200 <= response.status_code < 300:
-            return
+            try:
+                created = response.json()
+                return created if isinstance(created, dict) else {}
+            except (ValueError, AttributeError):
+                return {}
         raise RuntimeError(f"Webhook returned HTTP {response.status_code}")
     raise RuntimeError("Webhook retry limit exceeded")
 
@@ -146,11 +152,11 @@ def own_user_id(session: requests.Session) -> str:
     return str(response.json().get("id") or "")
 
 
-def payloads_for(message: dict[str, Any]) -> list[dict[str, Any]]:
+def payloads_for(message: dict[str, Any], quote: str = "") -> list[dict[str, Any]]:
     author = message.get("author") or {}; display_name = author.get("global_name") or author.get("username") or "Discord"
     original_time = parse_time(message["timestamp"]).astimezone().strftime("%m-%d %H:%M")
     username = safe_username(f"[历史 {original_time}] {display_name}")
-    content = message_content(message)
+    content = "\n".join(part for part in (quote, message_content(message)) if part)
     parts = split_content(content); embeds = [clean_embed(item) for source in message_sources(message) for item in (source.get("embeds") or [])][:10]
     embeds = limit_embeds([item for item in embeds if item])
     if not parts: parts = ["" if embeds else "*(无文字)*"]
@@ -300,17 +306,41 @@ def plan_backfill(config: dict[str, Any], account_id: str | None, source_id: str
     return plan
 
 
+def webhook_details(session: requests.Session, webhook_url: str) -> dict[str, str]:
+    """GET only reads the webhook's guild and channel, for links to earlier copies."""
+    try:
+        response = session.get(webhook_url, timeout=(5, 10))
+        if response.status_code == 200:
+            data = response.json(); return {"guild_id": str(data.get("guild_id") or ""), "channel_id": str(data.get("channel_id") or "")}
+    except (requests.RequestException, ValueError, AttributeError):
+        pass
+    return {}
+
+
 def send_backfill(plan: BackfillPlan, progress: Callable[[int, int, str], None] | None = None, cancelled: Callable[[], bool] | None = None,
                   session: requests.Session | None = None, sent: SentLog | None = None) -> int:
     """Send the plan oldest first. Returns how many messages were sent; raises on a webhook failure."""
     sent = sent or SentLog(); destination = session or requests.Session(); url = webhook_wait_url(plan.webhook_url); done = 0
+    try: delivery_record.load_targets()
+    except OSError: pass
+    hook_info: dict[str, str] | None = None
     try:
         for channel, message in plan.messages:
             if cancelled and cancelled(): break
-            for payload in payloads_for(message):
+            quote = ""
+            reply = reply_info(message)
+            if reply:
+                target = delivery_record.find_target(plan.hook_id, reply.source_id)
+                if target and hook_info is None: hook_info = webhook_details(destination, plan.webhook_url)
+                quote = reply_quote(reply, message_link((hook_info or {}).get("guild_id"), (hook_info or {}).get("channel_id"), target))
+            target_id = None
+            for index, payload in enumerate(payloads_for(message, quote)):
                 if plan.is_category: payload["username"] = safe_username(f"[#{channel.get('name') or channel['id']}] {payload['username']}")
-                post_with_retry(destination, url, payload)
+                created = post_with_retry(destination, url, payload)
+                if index == 0: target_id = created.get("id")
             sent.add(plan.hook_id, str(message["id"])); done += 1
+            try: delivery_record.record(plan.hook_id, channel["id"], message["id"], target_id=target_id)
+            except OSError: pass
             if progress: progress(done, len(plan.messages), str(message["id"]))
     finally:
         if session is None: destination.close()
