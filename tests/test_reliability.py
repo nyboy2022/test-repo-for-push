@@ -150,6 +150,17 @@ class DeliveryTests(Base):
         forwarder._deliver(core.QueueItem(incoming()), URL)
         self.assertEqual(session.post.call_args.kwargs["json"]["content"], "hello")
 
+    def test_role_mentions_are_dropped(self):
+        strip = core.strip_role_mentions
+        self.assertEqual(strip("Trimmed at 1.25 <@&1372400104992145448> <@&947568132384514119>"), "Trimmed at 1.25")
+        self.assertEqual(strip("<@&1> Spy 739c .90 <@&2> now"), "Spy 739c .90 now")
+        self.assertEqual(strip("line one\n<@&1> <@&2>"), "line one")
+        self.assertEqual(strip("a  b\n  keep <@123>"), "a  b\n  keep <@123>")
+        message = incoming(); message.content = "Added new average .75 <@&5>"
+        forwarder = self.forwarder(); session = self.with_session(forwarder, [response(204)])
+        forwarder._deliver(core.QueueItem(message), URL)
+        self.assertEqual(session.post.call_args.kwargs["json"]["content"], "Added new average .75")
+
     def test_gateway_reply_is_read(self):
         parent = FakeObject(id=41, author=FakeObject(display_name="_forbe"), content="Spy 739c .90 <@&5>", attachments=[], embeds=[], message_snapshots=None)
         reply = incoming(message_id=42); reply.type = core.discord.MessageType.reply; reply.message_snapshots = None

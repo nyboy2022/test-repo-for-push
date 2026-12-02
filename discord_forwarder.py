@@ -110,8 +110,18 @@ def message_sources(message: Any) -> list[Any]:
     return [message, *nested]
 
 
+_ROLE_INLINE = re.compile(r"[ \t]*<@&\d+>[ \t]*")
+
+
+def strip_role_mentions(text: str) -> str:
+    """Roles of the source server show up as unknown roles in the destination, so drop them."""
+    if "<@&" not in text: return text
+    return "\n".join(_ROLE_INLINE.sub(" ", line).strip() if "<@&" in line else line for line in text.split("\n")).strip()
+
+
 def message_text(message: Any) -> str:
-    return "\n".join(str(_get(item, "content")) for item in message_sources(message) if _get(item, "content"))
+    texts = (strip_role_mentions(str(_get(item, "content") or "")) for item in message_sources(message))
+    return "\n".join(text for text in texts if text)
 
 
 def message_attachments(message: Any) -> list[Any]:
